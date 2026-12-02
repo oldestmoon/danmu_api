@@ -9,7 +9,10 @@ import assert from 'node:assert';
 import { Envs } from '../../configs/envs.js';
 import { Globals } from '../../configs/globals.js';
 import { Season } from '../../models/dandan-model.js';
-import { findSecondaryMatches, applyMergeLogic, resolveDubVersionLinkIndex, mergeLinkEntry } from '../../utils/merge-util.js';
+import { findSecondaryMatches, applyMergeLogic, resolveDubVersionLinkIndex, mergeLinkEntry, cleanText } from '../../utils/merge-util.js';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { createTrace, runWithTrace, traceStep, useAsyncLocalStorage } from '../../utils/pipeline-trace.js';
+import { PRIMARY_TITLES, SECONDARY_TITLES } from '../helpers/crayon-shinchan-titles.js';
 
 test('merge findSecondaryMatches 忽略规则与剧集标题的季度与类型噪声', () => {
   Globals.init({ LOG_LEVEL: 'error' });
@@ -88,6 +91,34 @@ test('merge findSecondaryMatches 忽略规则与剧集标题的季度与类型�
     if (savedEnvRules === undefined) delete process.env.CUSTOM_MERGE_RULES;
     else process.env.CUSTOM_MERGE_RULES = savedEnvRules;
   }
+});
+
+test('merge findSecondaryMatches 标题年份一致时豁免类型标签差异', () => {
+  Globals.init({ LOG_LEVEL: 'error' });
+  const buildAnime = (animeId, animeTitle, source, typeDescription) => ({
+    animeId,
+    bangumiId: String(animeId),
+    animeTitle,
+    aliases: [],
+    source,
+    type: 'tvseries',
+    typeDescription,
+    startDate: '1973-04-06T00:00:00.000Z',
+    links: Array.from({ length: 53 }, (_, i) => ({ title: `第${i + 1}集` })),
+    episodeCount: 53,
+  });
+  const matched = (primary, secondary) => findSecondaryMatches(primary, [secondary], new Set(), [secondary.source]).length;
+
+  // 同一部作品在不同源被标注为电视剧与动漫，标题中年份一致时跳过媒体类型冲突检测
+  assert.strictEqual(matched(
+    buildAnime(1, '泰罗奥特曼(1973)【电视剧】from tencent', 'tencent', '电视剧'),
+    buildAnime(2, '泰罗奥特曼(1973)【动漫】from iqiyi', 'iqiyi', '动漫'),
+  ), 1, '年份一致时豁免电视剧与动漫的类型差异');
+
+  assert.strictEqual(matched(
+    buildAnime(3, '泰罗奥特曼(1973)【电视剧】from tencent', 'tencent', '电视剧'),
+    buildAnime(4, '泰罗奥特曼(1996)【动漫】from iqiyi', 'iqiyi', '动漫'),
+  ), 0, '年份不同时不豁免类型差异');
 });
 test('merge findSecondaryMatches 配音版本年份豁免与季标记集证据', () => {
   Globals.init({ LOG_LEVEL: 'error' });
@@ -179,6 +210,52 @@ test('merge findSecondaryMatches 配音版本年份豁免与季标记集证据',
     Globals.envs.customMergeRules = savedRules;
   }
 });
+test('merge findSecondaryMatches hanjutv 年份按无效日期处理', () => {
+  Globals.init({ LOG_LEVEL: 'error' });
+  const epTitles = (count, name) => Array.from({ length: count }, (_, i) => `第${i + 1}集 ${name}`);
+  const buildAnime = (animeId, animeTitle, source, startDate, titles) => ({
+    animeId,
+    bangumiId: String(animeId),
+    animeTitle,
+    aliases: [],
+    source,
+    type: 'tvseries',
+    typeDescription: '电视剧',
+    startDate,
+    links: titles.map((title) => ({ title })),
+    episodeCount: titles.length,
+  });
+
+  // hanjutv 的年份字段不准确，参与比对时按无效日期处理，年份差不参与判定
+  assert.strictEqual(
+    findSecondaryMatches(
+      buildAnime(1, '大奉打更人(2024)【电视剧】from hanjutv', 'hanjutv', '2019-01-01T00:00:00.000Z', epTitles(42, '天涯思君不可忘')),
+      [buildAnime(2, '大奉打更人(2024)【电视剧】from youku', 'youku', '2024-12-28T00:00:00.000Z', epTitles(40, '少年张无忌'))],
+      new Set(), ['youku'],
+    ).length,
+    1, 'hanjutv 年份不参与比对',
+  );
+
+  assert.strictEqual(
+    findSecondaryMatches(
+      buildAnime(3, '大奉打更人(2024)【电视剧】from tencent', 'tencent', '2019-01-01T00:00:00.000Z', epTitles(42, '天涯思君不可忘')),
+      [buildAnime(4, '大奉打更人(2024)【电视剧】from youku', 'youku', '2024-12-28T00:00:00.000Z', epTitles(40, '少年张无忌'))],
+      new Set(), ['youku'],
+    ).length,
+    0, '其余来源的年份差照常阻断',
+  );
+
+  // 副源为 hanjutv 时同样按无效日期处理
+  assert.strictEqual(
+    findSecondaryMatches(
+      buildAnime(5, '大奉打更人(2024)【电视剧】from tencent', 'tencent', '2024-12-28T00:00:00.000Z', epTitles(42, '天涯思君不可忘')),
+      [buildAnime(6, '大奉打更人(2024)【电视剧】from hanjutv', 'hanjutv', '2019-01-01T00:00:00.000Z', epTitles(40, '少年张无忌'))],
+      new Set(), ['hanjutv'],
+    ).length,
+    1, '副源为 hanjutv 时年份不参与比对',
+  );
+});
+
 test('merge findSecondaryMatches 同一配音版本只并入一条', () => {
   Globals.init({ LOG_LEVEL: 'error' });
   const buildAnime = (animeId, animeTitle, source, titles) => ({
@@ -221,6 +298,41 @@ test('merge findSecondaryMatches 同一配音版本只并入一条', () => {
     ],
   }).length, 1, '同一作品的同语言结果只保留最高分一条');
 });
+test('merge findSecondaryMatches 剧场版阻断按标题与别名全集比对', () => {
+  Globals.init({ LOG_LEVEL: 'error' });
+  const buildAnime = (animeId, animeTitle, source, typeDescription, startDate, count, aliases = []) => ({
+    animeId,
+    bangumiId: String(animeId),
+    animeTitle,
+    aliases,
+    source,
+    type: typeDescription,
+    typeDescription,
+    startDate,
+    links: Array.from({ length: count }, (_, i) => ({ title: `第${i + 1}集` })),
+    episodeCount: count,
+  });
+
+  // 电影（bilibili）与动画某季（animeko）因「别名」命中完全一致而得到 1.0 相似度，
+  // 剧场版阻断须在「标题 + 别名」全集上判定，才能拦住这类跨类型误合并
+  const movie  = buildAnime(1, '银河护卫队(2014)【电影】from bilibili', 'bilibili', '电影', '2014-08-01T00:00:00.000Z', 2);
+  const series = buildAnime(2, '银河守护者 第一季(2015)【TV动画】from animeko', 'animeko', 'TV动画', '2015-09-26T00:00:00.000Z', 26, ['银河护卫队']);
+  assert.deepStrictEqual(
+    findSecondaryMatches(movie, [series], new Set(), ['animeko']).map((a) => a.animeId),
+    [],
+    '电影与共享别名的动画季不应合并',
+  );
+
+  // 同为 TV 动画且标题一致仍正常合并，阻断不影响常规匹配
+  const tvPrimary   = buildAnime(3, '银河守护者 第二季(2017)【TV动画】from dandan', 'dandan', 'TV动画', '2017-01-01T00:00:00.000Z', 25);
+  const tvSecondary = buildAnime(4, '银河守护者 第二季(2017)【TV动画】from animeko', 'animeko', 'TV动画', '2017-01-01T00:00:00.000Z', 25);
+  assert.deepStrictEqual(
+    findSecondaryMatches(tvPrimary, [tvSecondary], new Set(), ['animeko']).map((a) => a.animeId),
+    [4],
+    'TV 动画之间不受剧场版阻断影响',
+  );
+});
+
 test('merge applyMergeLogic 集对齐不绕过年份校验', async () => {
   Globals.init({ LOG_LEVEL: 'error', MERGE_SOURCE_PAIRS: 'tencent&aiyifan' });
   const epLinks = (count, name) => Array.from({ length: count }, (_, i) => ({
@@ -245,9 +357,12 @@ test('merge applyMergeLogic 集对齐不绕过年份校验', async () => {
   Globals.animes = [primary, wrong];
   await applyMergeLogic([primary, wrong]);
 
-  assert.strictEqual(primary.links.some((link) => String(link.url).includes('aiyifan')), false, '年份差 2 年的同名不同作品不因集对齐而关联');
-  assert.strictEqual(primary.mergedChildren, undefined, '未产生合并子条目');
-  assert.strictEqual(wrong.links.some((link) => String(link.url).includes('tencent')), false, '副源链接未被改写');
+  // 合并写入的是主源副本，原主源与副源对象不被改写，故按结果列表是否新增合并条目判定
+  assert.strictEqual(
+    Globals.animes.some((anime) => String(anime.animeTitle).includes('from tencent&aiyifan')), false,
+    '年份差 2 年的同名不同作品不因集对齐而关联',
+  );
+  assert.strictEqual(Globals.animes.length, 2, '未产生合并条目');
 });
 test('merge resolveDubVersionLinkIndex 按配音版本选择主源链接', () => {
   const filteredLinks = [
@@ -315,6 +430,30 @@ test('merge findSecondaryMatches 英文别名中的独立 I 不作季度标记',
   assert.strictEqual(matched(primary, buildAnime(4, '正相反的你与我(2026)【TV动画】from animeko', 'animeko',
     englishAliases)), true, '同季候选不受影响');
 });
+test('merge findSecondaryMatches 别名参与候选比对', () => {
+  Globals.init({ LOG_LEVEL: 'error' });
+  const buildAnime = (animeId, animeTitle, source, aliases) => ({
+    animeId,
+    bangumiId: String(animeId),
+    animeTitle,
+    aliases,
+    source,
+    type: 'tvseries',
+    typeDescription: 'TV动画',
+    startDate: '2023-09-29T00:00:00.000Z',
+    links: Array.from({ length: 12 }, (_, i) => ({ title: `第${i + 1}集` })),
+    episodeCount: 12,
+  });
+  const matched = (secondary) => findSecondaryMatches(
+    buildAnime(1, '葬送的芙莉莲(2023)【TV动画】from bilibili', 'bilibili', ['Frieren: Beyond the Journey End', '葬送のフリーレン']),
+    [secondary], new Set(), [secondary.source],
+  ).length;
+
+  assert.strictEqual(matched(buildAnime(2, '葬送的芙莉莲(2023)【TV动画】from dandan', 'dandan', [])), 1, '按主源剧名命中');
+  assert.strictEqual(matched(buildAnime(3, 'Frieren: Beyond the Journey End(2023)【TV动画】from dandan', 'dandan', [])), 1, '按主源别名命中');
+  assert.strictEqual(matched(buildAnime(4, '葬送のフリーレン(2023)【TV动画】from dandan', 'dandan', [])), 1, '按主源日文别名命中');
+});
+
 test('merge findSecondaryMatches 罗马数字 II/III/IV 作季度标记', () => {
   Globals.init({ LOG_LEVEL: 'error' });
   const buildAnime = (animeId, animeTitle, source) => ({
@@ -372,6 +511,86 @@ test('merge findSecondaryMatches 中文数字季号取完整数字', () => {
     buildAnime(4, '长篇番剧 第十三季(2024)【TV动画】from bahamut', 'bahamut')),
     true, '同为第十三季的候选仍可匹配');
 });
+test('merge cleanText 对相同输入返回一致的清洗结果', () => {
+  const raw = '【bilibili1】 第1話 買東西記';
+  const first = cleanText(raw);
+  const second = cleanText(raw);
+  assert.equal(cleanText(raw), first, '重复清洗同一标题结果一致');
+  // 二次调用走缓存路径，结果与首洗一致；清洗结果再清洗保持不变（缓存不改变输出）
+  assert.equal(cleanText(raw), second, '缓存命中路径与首洗结果一致');
+  assert.equal(cleanText(first), first, '清洗结果幂等');
+  assert.notEqual(cleanText('第2話 畫畫記'), first, '不同标题不受缓存串扰');
+});
+// 蜡笔小新集标题夹具的合并流程，供集数对齐与相似度缓存用例共用
+const mergeCrayonFixture = async () => {
+  Globals.init({ LOG_LEVEL: 'error', MERGE_SOURCE_PAIRS: 'bilibili&tencent' });
+  const buildAnime = (animeId, animeTitle, source, typeDescription, titles) => ({
+    animeId,
+    bangumiId: String(animeId),
+    animeTitle,
+    aliases: [],
+    source,
+    type: 'tvseries',
+    typeDescription,
+    startDate: '1992-01-01T00:00:00.000Z',
+    links: titles.map((title, i) => ({ title, url: `${source}:${animeId}:${i}` })),
+    episodeCount: titles.length,
+  });
+  const primary = buildAnime(5048637, '蜡笔小新 中文(1992)【TV动画】from bilibili', 'bilibili', 'TV动画', PRIMARY_TITLES);
+  const secondary = buildAnime(3670126, '蜡笔小新 第1季(1992)【2D动漫】from tencent', 'tencent', '2D动漫', SECONDARY_TITLES);
+  Globals.animes = [primary, secondary];
+  await applyMergeLogic([primary, secondary]);
+  return Globals.animes.find((anime) => anime.animeTitle.includes('from bilibili&tencent'));
+};
+// 合并条目的集标题与链接序列，用于比对缓存复用下的合并结果
+const crayonMergedLinks = async () => {
+  const merged = await mergeCrayonFixture();
+  return merged.links.map((link) => `${link.title}||${link.url}`);
+};
+test('merge applyMergeLogic 副源多数集无集号时不产生整体偏移落单', async () => {
+  const merged = await mergeCrayonFixture();
+  assert.ok(merged, '产生合并条目');
+  // 479 集对齐并入；副源唯一无对应内容的主源跳集区副源集（跟妈妈一起洗澡）落单在尾部
+  assert.equal(merged.links.length, 480, '对齐集正常并入，无对应主源集的副源集落单');
+  assert.equal(String(merged.links[0].url).includes('tencent:'), true, '首集副源并入对应主集');
+  assert.match(merged.links[0].title, /买东西记/, '首集标题保持主源内容');
+  assert.equal(String(merged.links[0].url).split('$$$').length, 2, '首集只容纳一个副源链接，尾部数字集号相同的另一集不再重复并入');
+  const softballPaired = merged.links.filter(link => /垒球比赛/.test(String(link.title)));
+  assert.equal(softballPaired.length, 2, '垒球比赛两话各自独立成条');
+  assert.ok(softballPaired.every(link => String(link.url).split('$$$').length === 2), '垒球比赛副源并入对应主源话，尾部数字集号不再造成错配');
+  assert.match(merged.links.at(-1).title, /跟妈妈一起洗澡/, '无对应主源内容的副源集落单在列表尾部');
+});
+test('merge applyMergeLogic 相似度标题缓存命中后合并结果一致', async () => {
+  const first = await crayonMergedLinks();
+  const second = await crayonMergedLinks();
+  assert.ok(first.length > 0, '合并产出条目');
+  assert.deepEqual(second, first, '缓存命中后的合并结果与首次完全一致');
+});
+test('merge applyMergeLogic 相似度标题缓存不串扰不同剧集的合并结果', async () => {
+  const baseline = await crayonMergedLinks();
+  // 先以另一组剧集填充缓存，再重跑夹具合并
+  Globals.init({ LOG_LEVEL: 'error', MERGE_SOURCE_PAIRS: 'bilibili&tencent' });
+  const buildOther = (id, source, titles) => ({
+    animeId: id,
+    bangumiId: String(id),
+    animeTitle: `其他剧 第${id}季(2020)【TV动画】from ${source}`,
+    aliases: [],
+    source,
+    type: 'tvseries',
+    typeDescription: 'TV动画',
+    startDate: '2020-01-01T00:00:00.000Z',
+    links: titles.map((title, i) => ({ title, url: `${source}:${id}:${i}` })),
+    episodeCount: titles.length,
+  });
+  const otherTitles = Array.from({ length: 30 }, (_, i) => `【bilibili1】 第${i + 1}话 其他内容${i}`);
+  Globals.animes = [
+    buildOther(7001, 'bilibili', otherTitles),
+    buildOther(7002, 'tencent', otherTitles),
+  ];
+  await applyMergeLogic(Globals.animes);
+  const afterOther = await crayonMergedLinks();
+  assert.deepEqual(afterOther, baseline, '不同剧集复用同一缓存后，夹具合并结果不变');
+});
 test('merge applyMergeLogic 集号基准不同时按季度偏移对齐', async () => {
   Globals.init({ LOG_LEVEL: 'error', MERGE_SOURCE_PAIRS: 'dandan&animeko' });
   const buildAnime = (animeId, animeTitle, source, titles) => ({
@@ -427,6 +646,100 @@ test('merge applyMergeLogic 集号基准不同时按季度偏移对齐', async (
   const reverseMerged = mergedOf('无限滑板 第二季', 'animeko');
   assert.notStrictEqual(reverseMerged, undefined, '反向场景产生合并条目');
   assert.strictEqual(reverseMerged.links.length, 13, '主源顺延编号时同样按季度偏移对齐');
+});
+
+test('merge applyMergeLogic 副源分部集号自第二话起时按集号对齐', async () => {
+  Globals.init({
+    LOG_LEVEL: 'error',
+    MERGE_SOURCE_PAIRS: 'dandan&animeko',
+    CUSTOM_MERGE_RULES: [
+      '飙马野郎 JOJO的奇妙冒险 第二&第三赛段(2026)【WEB动画】@animeko -> 飙马野郎 JOJO的奇妙冒险 第一赛段(2026)【网络放送】@dandan',
+      '飙马野郎 JOJO的奇妙冒险 第一赛段(2026)【WEB动画】@animeko -> 飙马野郎 JOJO的奇妙冒险 第一赛段(2026)【网络放送】@dandan',
+    ].join(';'),
+  });
+  const buildAnime = (animeId, animeTitle, source, typeDescription, titles) => ({
+    animeId,
+    bangumiId: String(animeId),
+    animeTitle,
+    aliases: [],
+    source,
+    type: 'web',
+    typeDescription,
+    startDate: '2026-03-18T16:00:00.000Z',
+    links: titles.map((title, i) => ({ title: `【${source}】 ${title}`, url: `${source}:${animeId}:${i}:${title}` })),
+    episodeCount: titles.length,
+  });
+  const numbersOf = (anime, source) => anime.links
+    .map((link) => new RegExp(`(?:^|\\$\\$\\$)${source}:\\d+:\\d+:第(\\d+)`).exec(String(link.url)))
+    .filter(Boolean)
+    .map((m) => Number(m[1]));
+
+  // 副源「第二&第三赛段」集号自第 2 话起（第 1 话由同一来源的「第一赛段」提供），两侧最小集号相差 1 时仍按集号对齐
+  const primary = buildAnime(19287, '飙马野郎 JOJO的奇妙冒险 第一赛段(2026)【网络放送】from dandan', 'dandan', '网络放送', [
+    '第1话 飙马野郎', '第2话 マウンテン・ティムへの依頼', '第3话 砂漠で生まれたならず者', '第4话 悪魔の手のひら',
+    '第5话', '第6话', '第7话', '第8话',
+  ]);
+  const stage1  = buildAnime(551918, '飙马野郎 JOJO的奇妙冒险 第一赛段(2026)【WEB动画】from animeko', 'animeko', 'WEB动画', ['第1话 飙马野郎']);
+  const stage23 = buildAnime(639938, '飙马野郎 JOJO的奇妙冒险 第二&第三赛段(2026)【WEB动画】from animeko', 'animeko', 'WEB动画', [
+    '第2话 警长对曼登·提姆的要求', '第3话 沙漠中诞生的法外之徒', '第4话 恶魔之掌', '第5话', '第6话', '第7话',
+    '第8话', '第9话', '第10话', '第11话', '第12话',
+  ]);
+
+  Globals.animes = [primary, stage1, stage23];
+  await applyMergeLogic([primary, stage1, stage23]);
+
+  const merged = Globals.animes.find((anime) => anime.animeTitle.includes('from dandan&animeko&animeko'));
+  assert.notStrictEqual(merged, undefined, '产生合并条目');
+  assert.strictEqual(merged.links.length, 12, '主源 8 集按集号对齐，副源多出的 4 集补在末尾');
+  assert.deepStrictEqual(numbersOf(merged, 'dandan'), [1, 2, 3, 4, 5, 6, 7, 8], '主源集号保持原有顺序');
+  assert.deepStrictEqual(numbersOf(merged, 'animeko'), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], '副源按集号对应，落单集补在末尾');
+});
+
+test('merge applyMergeLogic 多条映射表路由按分部标记各自生效', async () => {
+  Globals.init({
+    LOG_LEVEL: 'error',
+    MERGE_SOURCE_PAIRS: 'dandan&animeko',
+    CUSTOM_MERGE_RULES: [
+      '飙马野郎 JOJO的奇妙冒险 第二&第三赛段(2026)【WEB动画】@animeko -> 飙马野郎 JOJO的奇妙冒险 第一赛段(2026)【网络放送】@dandan | E2~E12>E2~E12',
+      '飙马野郎 JOJO的奇妙冒险 第一赛段(2026)【WEB动画】@animeko -> 飙马野郎 JOJO的奇妙冒险 第一赛段(2026)【网络放送】@dandan | E1>E1',
+    ].join(';'),
+  });
+  const buildAnime = (animeId, animeTitle, source, typeDescription, titles) => ({
+    animeId,
+    bangumiId: String(animeId),
+    animeTitle,
+    aliases: [],
+    source,
+    type: 'web',
+    typeDescription,
+    startDate: '2026-03-18T16:00:00.000Z',
+    links: titles.map((title, i) => ({ title: `【${source}】 ${title}`, url: `${source}:${animeId}:${i}:${title}` })),
+    episodeCount: titles.length,
+  });
+  const numbersOf = (anime, source) => anime.links
+    .map((link) => new RegExp(`(?:^|\\$\\$\\$)${source}:\\d+:\\d+:第(\\d+)`).exec(String(link.url)))
+    .filter(Boolean)
+    .map((m) => Number(m[1]));
+
+  // 两条规则的标题剥离分部噪声后相同，按分部标记分别命中各自的副源条目
+  const primary = buildAnime(19287, '飙马野郎 JOJO的奇妙冒险 第一赛段(2026)【网络放送】from dandan', 'dandan', '网络放送', [
+    '第1话 飙马野郎', '第2话 マウンテン・ティムへの依頼', '第3话 砂漠で生まれたならず者', '第4话 悪魔の手のひら',
+    '第5话', '第6话', '第7话', '第8话',
+  ]);
+  const stage1  = buildAnime(551918, '飙马野郎 JOJO的奇妙冒险 第一赛段(2026)【WEB动画】from animeko', 'animeko', 'WEB动画', ['第1话 飙马野郎']);
+  const stage23 = buildAnime(639938, '飙马野郎 JOJO的奇妙冒险 第二&第三赛段(2026)【WEB动画】from animeko', 'animeko', 'WEB动画', [
+    '第2话 警长对曼登·提姆的要求', '第3话 沙漠中诞生的法外之徒', '第4话 恶魔之掌', '第5话', '第6话', '第7话',
+    '第8话', '第9话', '第10话', '第11话', '第12话',
+  ]);
+
+  Globals.animes = [primary, stage1, stage23];
+  await applyMergeLogic([primary, stage1, stage23]);
+
+  const merged = Globals.animes.find((anime) => anime.animeTitle.includes('from dandan&animeko&animeko'));
+  assert.notStrictEqual(merged, undefined, '产生合并条目');
+  assert.strictEqual(merged.links.length, 12, '第一赛段并入第 1 话，第二&第三赛段并入第 2~8 话，落单集补在末尾');
+  assert.deepStrictEqual(numbersOf(merged, 'dandan'), [1, 2, 3, 4, 5, 6, 7, 8], '主源集号保持原有顺序');
+  assert.deepStrictEqual(numbersOf(merged, 'animeko'), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], '两条路由各自生效，副源集号连续');
 });
 test('merge applyMergeLogic 单集断层按零偏移方向对齐', async () => {
   Globals.init({ LOG_LEVEL: 'error', MERGE_SOURCE_PAIRS: 'dandan&animeko' });
@@ -501,6 +814,33 @@ test('merge applyMergeLogic 多季划分与合集按季切片对齐', async () =
   assert.deepStrictEqual(numbersOf(merged('我推的孩子 第二季'), 'bahamut'), Array.from({ length: 13 }, (_, i) => i + 12), 'S2 对应合集第 12~24 集');
   assert.deepStrictEqual(numbersOf(merged('我推的孩子 第三季'), 'bahamut'), Array.from({ length: 11 }, (_, i) => i + 25), 'S3 对应合集第 25~35 集');
 });
+test('merge applyMergeLogic 合集探测分离 3D 与 2D', async () => {
+  Globals.init({ LOG_LEVEL: 'error', MERGE_SOURCE_PAIRS: 'tencent&iqiyi' });
+  const buildAnime = (animeId, animeTitle, source, typeDescription, startDate, count) => ({
+    animeId,
+    bangumiId: String(animeId),
+    animeTitle,
+    aliases: [],
+    source,
+    type: 'tvseries',
+    typeDescription,
+    startDate,
+    links: Array.from({ length: count }, (_, i) => ({ title: `【${source}】 第${i + 1}集`, url: `${source}:${animeId}:${i}:${i + 1}` })),
+    episodeCount: count,
+  });
+
+  // 组内存在第二季资源时才进入合集探测；3D 短番与 2D 长番分属不同维度组，2D 长番不被判为合集
+  const twoD   = buildAnime(1, '择天记(2020)【动漫】from tencent', 'tencent', '动漫', '2020-01-01T00:00:00.000Z', 61);
+  const second = buildAnime(2, '择天记 第二季(2026)【动漫】from iqiyi', 'iqiyi', '动漫', '2026-01-01T00:00:00.000Z', 26);
+  const threeD = buildAnime(3, '择天记(2026)【3D动漫】from iqiyi', 'iqiyi', '3D动漫', '2026-01-01T00:00:00.000Z', 26);
+
+  Globals.animes = [twoD, second, threeD];
+  await applyMergeLogic([twoD, second, threeD]);
+
+  assert.strictEqual(Globals.animes.some((anime) => String(anime.animeTitle).includes('&')), false, '3D 与 2D 不互为合集，不产生合并条目');
+  assert.strictEqual(Globals.animes.length, 3, '三个条目各自保留');
+});
+
 test('merge applyMergeLogic 非整数集号按番外落单', async () => {
   Globals.init({ LOG_LEVEL: 'error', MERGE_SOURCE_PAIRS: 'dandan&bahamut' });
   const buildAnime = (animeId, source, titles) => ({
@@ -537,6 +877,205 @@ test('merge applyMergeLogic 非整数集号按番外落单', async () => {
   assert.deepStrictEqual(numbersOf(merged, 'bahamut'), [...Array.from({ length: 12 }, (_, i) => `第${i + 1}集`), '第5.5集'], '副源正片按集号对应，5.5 集沉至末尾不占用正片位置');
   assert.strictEqual(String(merged.links[12].url).includes('$$$'), false, '番外链接不含副源分段，保持落单');
 });
+test('merge applyMergeLogic 小数集号不参与集号基准统计', async () => {
+  Globals.init({ LOG_LEVEL: 'error', MERGE_SOURCE_PAIRS: 'dandan&bahamut' });
+  const buildAnime = (animeId, source, titles) => ({
+    animeId,
+    bangumiId: String(animeId),
+    animeTitle: `一拳超人 第三季(2026)【TV动画】from ${source}`,
+    aliases: [],
+    source,
+    type: 'tvseries',
+    typeDescription: 'TV动画',
+    startDate: '2026-01-01T00:00:00.000Z',
+    links: titles.map((title, i) => ({ title: `【${source}】 ${title}`, url: `${source}:${animeId}:${i}:${title}` })),
+    episodeCount: titles.length,
+  });
+  const numbersOf = (anime, source) => {
+    const pattern = new RegExp('(?:^|\\$\\$\\$)' + source + ':\\d+:\\d+:第([\\d.]+)集');
+    return anime.links.map((link) => pattern.exec(String(link.url))).filter(Boolean).map((m) => m[1]);
+  };
+
+  // 副源首条为 24.5 集番外、正片自第 25 集承接上一季：小数集号不参与最小正片集号统计
+  const primary   = buildAnime(1, 'dandan', Array.from({ length: 12 }, (_, i) => `第${i + 1}集`));
+  const secondary = buildAnime(2, 'bahamut', ['第24.5集', ...Array.from({ length: 12 }, (_, i) => `第${i + 25}集`)]);
+
+  Globals.animes = [primary, secondary];
+  await applyMergeLogic([primary, secondary]);
+
+  const merged = Globals.animes.find((anime) => String(anime.animeTitle).includes('from dandan&bahamut'));
+  assert.notStrictEqual(merged, undefined, '产生合并条目');
+  assert.deepStrictEqual(numbersOf(merged, 'dandan'), ['1', '2', '3', '4', '5', '6', '7', '8', '9', '10', '11', '12'], '主源集号保持原有顺序');
+  assert.deepStrictEqual(numbersOf(merged, 'bahamut'), ['25', '26', '27', '28', '29', '30', '31', '32', '33', '34', '35', '36', '24.5'], '副源正片按承接编号对齐，番外沉底');
+});
+
+test('merge applyMergeLogic 集号制导定位到已占用主源集时副源集落单', async () => {
+  Globals.init({ LOG_LEVEL: 'error', MERGE_SOURCE_PAIRS: 'dandan&bahamut' });
+  const buildAnime = (animeId, source, titles) => ({
+    animeId,
+    bangumiId: String(animeId),
+    animeTitle: `占用落单测试(2026)【TV动画】from ${source}`,
+    aliases: [],
+    source,
+    type: 'TV动画',
+    typeDescription: 'TV动画',
+    startDate: '2026-01-01T00:00:00.000Z',
+    links: titles.map((title, i) => ({ title: `【${source}】 ${title}`, url: `${source}:${animeId}:${i}` })),
+    episodeCount: titles.length,
+  });
+
+  // 副源两集声明同一集号且标题不同，两者都经集号制导定位到主源第 3 集
+  const primary = buildAnime(1, 'dandan', ['第1集 甲', '第2集 乙', '第3集 丙', '第4集 丁']);
+  const secondary = buildAnime(2, 'bahamut', ['第1集 甲', '第2集 乙', '第3集 丙', '第3集 丙之二']);
+
+  Globals.animes = [primary, secondary];
+  await applyMergeLogic([primary, secondary]);
+
+  const merged = Globals.animes.find((anime) => String(anime.animeTitle).includes('from dandan&bahamut'));
+  assert.notStrictEqual(merged, undefined, '产生合并条目');
+  const third = merged.links[2];
+  assert.strictEqual(String(third.url).split('$$$').length, 2, '主源第3集只并入先定位到的一集');
+  assert.match(String(third.url), /bahamut:2:2/, '并入的是先处理且内容对应的一集');
+  assert.strictEqual(merged.links.length, 5, '后定位的重复集号集落单为独立条目');
+});
+test('merge applyMergeLogic 主源跳集时副源尾部数字集号按锚点配对', async () => {
+  Globals.init({ LOG_LEVEL: 'error', MERGE_SOURCE_PAIRS: 'dandan&bahamut' });
+  const buildAnime = (animeId, source, titles) => ({
+    animeId,
+    bangumiId: String(animeId),
+    animeTitle: `跳集集号测试(2026)【TV动画】from ${source}`,
+    aliases: [],
+    source,
+    type: 'TV动画',
+    typeDescription: 'TV动画',
+    startDate: '2026-01-01T00:00:00.000Z',
+    links: titles.map((title, i) => ({ title: `【${source}】 ${title}`, url: `${source}:${animeId}:${i}` })),
+    episodeCount: titles.length,
+  });
+
+  // 主源缺第 4 集；副源每集标题带尾部数字，集号差投票须按标题命中的对应关系配对，
+  // 不能由几何位置偏移推出集号偏移
+  const primary = buildAnime(1, 'dandan', [
+    '第1集 标题1', '第2集 标题2', '第3集 标题3', '第5集 标题5', '第6集 标题6',
+    '第7集 标题7', '第8集 标题8', '第9集 标题9', '第10集 标题10', '第11集 标题11',
+  ]);
+  const secondary = buildAnime(2, 'bahamut', [
+    '标题1 第1', '标题2 第2', '标题3 第3', '标题4 第4', '标题5 第5', '标题6 第6',
+    '标题7 第7', '标题8 第8', '标题9 第9', '标题10 第10', '标题11 第11',
+  ]);
+
+  Globals.animes = [primary, secondary];
+  await applyMergeLogic([primary, secondary]);
+
+  const merged = Globals.animes.find((anime) => String(anime.animeTitle).includes('from dandan&bahamut'));
+  assert.notStrictEqual(merged, undefined, '产生合并条目');
+  assert.strictEqual(merged.links.length, 11, '主源 10 集全部并入，副源多出的一集落单');
+  for (let i = 0; i < 10; i++) {
+    const num = i < 3 ? i + 1 : i + 2;
+    assert.match(String(merged.links[i].title), new RegExp(`第${num}集`), `主源第 ${num} 集保持原位`);
+    assert.match(String(merged.links[i].url), new RegExp(`bahamut:2:${num - 1}`), `第 ${num} 集并入同集号的副源集`);
+  }
+  assert.match(String(merged.links[10].title), /标题4/, '主源缺第 4 集，对应的副源集落单');
+});
+test('merge applyMergeLogic 副源重复集号时同一主源集只并入一集', async () => {
+  Globals.init({ LOG_LEVEL: 'error', MERGE_SOURCE_PAIRS: 'dandan&bahamut' });
+  const buildAnime = (animeId, source, titles) => ({
+    animeId,
+    bangumiId: String(animeId),
+    animeTitle: `重复集号测试(2026)【TV动画】from ${source}`,
+    aliases: [],
+    source,
+    type: 'TV动画',
+    typeDescription: 'TV动画',
+    startDate: '2026-01-01T00:00:00.000Z',
+    links: titles.map((title, i) => ({ title: `【${source}】 ${title}`, url: `${source}:${animeId}:${i}` })),
+    episodeCount: titles.length,
+  });
+
+  // 副源接口偶发把两集标成同一集号：主源同一集只容纳一个副源链接，另一集按位置落到后续主源集
+  const primary = buildAnime(1, 'dandan', ['第1集 甲', '第2集 乙', '第3集 丙', '第4集 丁', '第5集 戊', '第6集 己']);
+  const secondary = buildAnime(2, 'bahamut', ['第1集 甲', '第2集 乙', '第3集 丙', '第4集 丁', '第5集 戊', '第5集 戊之二']);
+
+  Globals.animes = [primary, secondary];
+  await applyMergeLogic([primary, secondary]);
+
+  const merged = Globals.animes.find((anime) => String(anime.animeTitle).includes('from dandan&bahamut'));
+  assert.notStrictEqual(merged, undefined, '产生合并条目');
+  assert.strictEqual(merged.links.length, 6, '合并条数与主源集数一致，重复集号不额外增加条目');
+  const fifth = merged.links[4];
+  assert.strictEqual(String(fifth.url).split('$$$').length, 2, '主源第5集只并入一个副源链接');
+  assert.match(String(fifth.url), /bahamut:2:4/, '并入第5集的是集号与内容都对应的那一集');
+});
+test('merge applyMergeLogic 小数番外序列按集号与文本共同对齐', async () => {
+  Globals.init({ LOG_LEVEL: 'error', MERGE_SOURCE_PAIRS: 'dandan&bahamut' });
+  const buildAnime = (animeId, source, unit) => ({
+    animeId,
+    bangumiId: String(animeId),
+    animeTitle: `小数序列测试(2026)【TV动画】from ${source}`,
+    aliases: [],
+    source,
+    type: 'tvseries',
+    typeDescription: 'TV动画',
+    startDate: '2026-01-01T00:00:00.000Z',
+    links: ['1', '2', '2.5', '3', '3.5', '4'].map((n, i) => ({
+      title: `【${source}】 第${n}集 第${n}集内容${i}`,
+      url: `${source}:${animeId}:${i}:第${n}集`,
+    })),
+    episodeCount: 6,
+  });
+
+  const primary = buildAnime(1, 'dandan', '话');
+  const secondary = buildAnime(2, 'bahamut', '集');
+
+  Globals.animes = [primary, secondary];
+  await applyMergeLogic([primary, secondary]);
+
+  const merged = Globals.animes.find((anime) => String(anime.animeTitle).includes('from dandan&bahamut'));
+  assert.notStrictEqual(merged, undefined, '产生合并条目');
+  assert.equal(merged.links.length, 6, '六集各自对齐，小数番外不因查重落单');
+  for (const link of merged.links) {
+    assert.equal(String(link.url).split('$$$').length, 2, `第 ${link.title} 集应并入了对应的副源链接: ${link.url}`);
+  }
+});
+test('merge applyMergeLogic 映射表按拉丁分部标记区分规则', async () => {
+  Globals.init({
+    LOG_LEVEL: 'error',
+    MERGE_SOURCE_PAIRS: 'dandan&animeko',
+    CUSTOM_MERGE_RULES: [
+      'JOJO的奇妙冒险 石之海 Part.2(2022)【网络放送】@animeko -> JOJO的奇妙冒险 石之海 Part.1(2022)【网络放送】@dandan | E1>E1',
+      'JOJO的奇妙冒险 石之海 Part.1(2022)【网络放送】@animeko -> JOJO的奇妙冒险 石之海 Part.1(2022)【网络放送】@dandan | E1~E12>E1~E12',
+    ].join(';'),
+  });
+  const buildAnime = (animeId, animeTitle, source, titles) => ({
+    animeId,
+    bangumiId: String(animeId),
+    animeTitle,
+    aliases: [],
+    source,
+    type: 'web',
+    typeDescription: '网络放送',
+    startDate: '2022-12-01T00:00:00.000Z',
+    links: titles.map((title, i) => ({ title: `【${source}】 ${title}`, url: `${source}:${animeId}:${i}:${title}` })),
+    episodeCount: titles.length,
+  });
+  const numbersOf = (anime, source) => anime.links
+    .map((link) => new RegExp(`(?:^|\\$\\$\\$)${source}:\\d+:\\d+:第(\\d+)集`).exec(String(link.url)))
+    .filter(Boolean)
+    .map((m) => Number(m[1]));
+  const titles = Array.from({ length: 12 }, (_, i) => `第${i + 1}集`);
+
+  // 两条规则的标题剥离分部写法后相同，Part.1 条目应命中分部一致的规则（E1~E12），不受书写顺序影响
+  const primary   = buildAnime(1, 'JOJO的奇妙冒险 石之海 Part.1(2022)【网络放送】from dandan', 'dandan', titles);
+  const secondary = buildAnime(2, 'JOJO的奇妙冒险 石之海 Part.1(2022)【网络放送】from animeko', 'animeko', titles);
+
+  Globals.animes = [primary, secondary];
+  await applyMergeLogic([primary, secondary]);
+
+  const merged = Globals.animes.find((anime) => String(anime.animeTitle).includes('from dandan&animeko'));
+  assert.notStrictEqual(merged, undefined, '产生合并条目');
+  assert.deepStrictEqual(numbersOf(merged, 'animeko'), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], 'Part.1 条目命中分部一致的规则，12 集全部并入');
+});
+
 test('merge applyMergeLogic 配音版本副源并入同配音版本链接', async () => {
   Globals.init({ LOG_LEVEL: 'error', MERGE_SOURCE_PAIRS: 'tencent&aiyifan' });
   const buildAnime = (animeId, animeTitle, source, titles) => ({
@@ -637,3 +1176,170 @@ test('merge applyMergeLogic 映射表集路由下的配音版本链接选择', a
     Globals.init({ LOG_LEVEL: 'error' });
   }
 });
+
+test('merge applyMergeLogic 单源配置保留原结果', async () => {
+  Globals.init({ LOG_LEVEL: 'error', MERGE_SOURCE_PAIRS: 'dandan,bahamut&dandan' });
+  const buildAnime = (animeId, source) => ({
+    animeId,
+    bangumiId: String(animeId),
+    animeTitle: `葬送的芙莉莲(2023)【TV动画】from ${source}`,
+    aliases: [],
+    source,
+    type: 'tvseries',
+    typeDescription: 'TV动画',
+    startDate: '2023-09-29T00:00:00.000Z',
+    links: Array.from({ length: 12 }, (_, i) => ({ title: `【${source}】 第${i + 1}集`, url: `${source}:${animeId}:${i}` })),
+    episodeCount: 12,
+  });
+
+  // dandan 既是单源配置（保留原结果）又是另一组的副源：作为副源被消费后仍需保留原结果
+  const dandan  = buildAnime(1, 'dandan');
+  const bahamut = buildAnime(2, 'bahamut');
+
+  Globals.animes = [dandan, bahamut];
+  await applyMergeLogic([dandan, bahamut]);
+
+  const titles = Globals.animes.map((anime) => String(anime.animeTitle));
+  assert.strictEqual(titles.some((title) => title.includes('from bahamut&dandan')), true, '另一组按主副源合并');
+  assert.strictEqual(titles.some((title) => /from dandan$/.test(title)), true, '单源配置的条目保留原结果');
+});
+
+test('merge applyMergeLogic 同一源参与不同组合并', async () => {
+  Globals.init({ LOG_LEVEL: 'error', MERGE_SOURCE_PAIRS: 'dandan&bahamut,dandan&animeko' });
+  const buildAnime = (animeId, source) => ({
+    animeId,
+    bangumiId: String(animeId),
+    animeTitle: `葬送的芙莉莲(2023)【TV动画】from ${source}`,
+    aliases: [],
+    source,
+    type: 'tvseries',
+    typeDescription: 'TV动画',
+    startDate: '2023-09-29T00:00:00.000Z',
+    links: Array.from({ length: 12 }, (_, i) => ({ title: `【${source}】 第${i + 1}集`, url: `${source}:${animeId}:${i}` })),
+    episodeCount: 12,
+  });
+
+  // 同一个源可以出现在多个组中，各组分别合并
+  const dandan  = buildAnime(1, 'dandan');
+  const bahamut = buildAnime(2, 'bahamut');
+  const animeko = buildAnime(3, 'animeko');
+
+  Globals.animes = [dandan, bahamut, animeko];
+  await applyMergeLogic([dandan, bahamut, animeko]);
+
+  const titles = Globals.animes.map((anime) => String(anime.animeTitle));
+  assert.strictEqual(titles.some((title) => title.includes('from dandan&bahamut')), true, 'dandan 与 bahamut 的组合生效');
+  assert.strictEqual(titles.some((title) => title.includes('from dandan&animeko')), true, 'dandan 与 animeko 的组合生效');
+});
+
+test('merge applyMergeLogic 映射表动态注入源受权限沙箱约束', async () => {
+  const rule = '葬送的芙莉莲@animeko -> 葬送的芙莉莲@dandan';
+  const buildAnime = (animeId, animeTitle, source) => ({
+    animeId,
+    bangumiId: String(animeId),
+    animeTitle,
+    aliases: [],
+    source,
+    type: 'tvseries',
+    typeDescription: 'TV动画',
+    startDate: '2023-04-12T00:00:00.000Z',
+    links: Array.from({ length: 12 }, (_, i) => ({ title: `【${source}】 第${i + 1}集`, url: `${source}:${animeId}:${i}` })),
+    episodeCount: 12,
+  });
+
+  try {
+    Globals.init({ LOG_LEVEL: 'error', MERGE_SOURCE_PAIRS: 'dandan&bahamut', CUSTOM_MERGE_RULES: rule });
+
+    // 映射表引入的 animeko 不在常规组内：命中规则的条目走特权通道放行
+    const ruledPrimary = buildAnime(1, '葬送的芙莉莲(2023)【TV动画】from dandan', 'dandan');
+    assert.strictEqual(
+      findSecondaryMatches(ruledPrimary, [buildAnime(2, '葬送的芙莉莲(2023)【TV动画】from animeko', 'animeko')], new Set(), []).length,
+      1, '空基础副源下命中规则的候选放行',
+    );
+    Globals.animes = [ruledPrimary, buildAnime(2, '葬送的芙莉莲(2023)【TV动画】from animeko', 'animeko')];
+    await applyMergeLogic(Globals.animes);
+    assert.strictEqual(
+      Globals.animes.some((anime) => String(anime.animeTitle).includes('from dandan&animeko')), true,
+      '命中规则的注入源条目并入',
+    );
+
+    // 未命中规则的注入源条目标题与主源相同，仍受权限沙箱阻断
+    const plainPrimary = buildAnime(11, '我推的孩子(2023)【TV动画】from dandan', 'dandan');
+    const injected     = buildAnime(12, '我推的孩子(2023)【TV动画】from animeko', 'animeko');
+    Globals.animes = [plainPrimary, injected];
+    await applyMergeLogic([plainPrimary, injected]);
+    assert.strictEqual(
+      Globals.animes.some((anime) => String(anime.animeTitle).includes('&')), false,
+      '未命中规则的注入源条目受权限沙箱阻断',
+    );
+  } finally {
+    Globals.init({ LOG_LEVEL: 'error' });
+  }
+});
+
+test('merge applyMergeLogic 合并后按最终 links 重算总集数', async () => {
+  Globals.init({ LOG_LEVEL: 'error', MERGE_SOURCE_PAIRS: 'dandan&animeko' });
+  const buildAnime = (animeId, animeTitle, source, count) => ({
+    animeId,
+    bangumiId: String(animeId),
+    animeTitle,
+    aliases: [],
+    source,
+    type: 'TV动画',
+    typeDescription: 'TV动画',
+    startDate: '2026-01-01T00:00:00.000Z',
+    links: Array.from({ length: count }, (_, i) => ({ title: `第${i + 1}集`, url: `${source}:${animeId}:${i}:第${i + 1}集` })),
+    episodeCount: count,
+  });
+
+  // 主源 2 集、副源 5 集、同标题同年：合并后 links 覆盖副源全部集
+  const primary   = buildAnime(1, '重算集数测试番剧(2026)【TV动画】from dandan', 'dandan', 2);
+  const secondary = buildAnime(2, '重算集数测试番剧(2026)【TV动画】from animeko', 'animeko', 5);
+  Globals.animes = [primary, secondary];
+  await applyMergeLogic([primary, secondary]);
+
+  const merged = Globals.animes.find((a) => a.animeTitle.startsWith('重算集数测试番剧') && a.animeTitle.includes('from dandan&animeko'));
+  assert.ok(merged, '应产生合并条目');
+  assert.ok(merged.links.length > 2, '合并后 links 多于主源');
+  assert.strictEqual(merged.episodeCount, merged.links.length, '总集数以最终 links 为准');
+});
+
+test('applyMergeLogic 登记源合并明细供接口详情展示', async () => {
+  useAsyncLocalStorage(AsyncLocalStorage);
+  Globals.init({ LOG_LEVEL: 'error', MERGE_SOURCE_PAIRS: 'dandan&bilibili,renren' });
+  process.env.CUSTOM_MERGE_RULES = '';
+
+  const buildAnime = (animeId, animeTitle, source, links) => ({
+    animeId, bangumiId: String(animeId), animeTitle, aliases: [],
+    source, type: 'web', typeDescription: '网络放送',
+    startDate: '2026-03-18T16:00:00.000Z', links,
+  });
+  const buildLinks = (count, platform) => Array.from({ length: count }, (_, i) => ({
+    id: 100 + i,
+    title: `【${platform}】 第${i + 1}集`,
+    url: `https://example.com/${platform}/${i + 1}`,
+  }));
+
+  // 追踪作用域内执行合并，使登记落到步骤
+  const trace = createTrace('GET', '/api/v2/search/anime');
+  const curAnimes = [
+    buildAnime(1, '合并主源(2026)【网络放送】from dandan', 'dandan', buildLinks(3, 'dandan')),
+    buildAnime(2, '合并主源(2026)【网络放送】from bilibili', 'bilibili', buildLinks(3, 'bilibili')),
+    buildAnime(3, '独立结果(2026)【网络放送】from renren', 'renren', buildLinks(2, 'renren')),
+  ];
+  // 合并是异步过程：结束后再归档步骤，登记才能带上合并明细
+  await runWithTrace(trace, async () => {
+    await applyMergeLogic(curAnimes, new Map());
+    traceStep('搜索·源合并与过滤', Date.now(), {});
+  });
+
+  const change = trace.steps[0].changes.find(c => c.config === 'MERGE_SOURCE_PAIRS');
+  assert.ok(change, '应登记源合并明细');
+  assert.equal(change.kind, 'stats');
+  assert.equal(change.context.单源保留, 'renren', '单源保留配置应说明');
+  assert.match(change.summary, /3 条候选合并为 2 条/);
+  assert.ok(change.table.rows.some(row => String(row.结果).includes('副源')), '合并项应列出副源');
+  assert.ok(change.table.rows.some(row => String(row.结果).includes('已并入')), '被消费的原始条目应说明去向');
+});
+
+
